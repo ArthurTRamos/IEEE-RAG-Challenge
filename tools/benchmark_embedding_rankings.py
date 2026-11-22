@@ -4,11 +4,14 @@
 import argparse
 from collections import defaultdict
 import csv
+from itertools import combinations
 import json
 from pathlib import Path
 from statistics import mean
 import time
 from types import SimpleNamespace
+
+import numpy as np
 
 from compare_embeddings import (BM25_B, BM25_K1, EMBED_MODEL_PATH, RRF_BM25_WEIGHT,
                                 RRF_DENSE_WEIGHT, RRF_K, BM25Retriever, encode_chunks, rank_chunks)
@@ -24,6 +27,48 @@ COVERAGE = ("distinct_docs", "docs_grade_1", "docs_grade_2", "docs_with_evidence
 METHODS = ("dense", "hybrid")
 ENCODERS = ("minilm-l6-v2", "arctic-embed-xs")
 LIMITS = (256, 512)
+SEARCH_PREFIX = "Represent this sentence for searching relevant passages: "
+ADDITIONAL_ENCODERS = (
+    ("e5-small-v2", "query: ", "passage: ", "mean"),
+    ("bge-small-en-v1.5", SEARCH_PREFIX, "", "cls"),
+    ("openscholar-retriever", "", "", "contriever"),
+)
+
+
+class OpenScholarEncoder:
+    """Apply Contriever's masked mean pooling to the published BERT checkpoint."""
+
+    def __init__(self, model_path):
+        import torch
+        from transformers import AutoTokenizer, BertModel
+
+        self.torch = torch
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+        model, loading = BertModel.from_pretrained(model_path, add_pooling_layer=False,
+                                                   local_files_only=True, output_loading_info=True)
+        if loading["missing_keys"] or loading["mismatched_keys"]:
+            raise ValueError(f"OpenScholar checkpoint does not match BERT: {loading}")
+        self.model = model.to(self.device).eval()
+        self.max_seq_length = 512
+
+    def encode(self, texts, batch_size=64):
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]), reverse=True)
+        embeddings = np.empty((len(texts), self.model.config.hidden_size), dtype=np.float32)
+        with self.torch.inference_mode():
+            for start in range(0, len(order), batch_size):
+                batch = order[start:start + batch_size]
+                inputs = self.tokenizer([texts[i] for i in batch], padding=True, truncation=True,
+                                        max_length=self.max_seq_length, return_tensors="pt").to(self.device)
+                hidden = self.model(**inputs).last_hidden_state
+                mask = inputs["attention_mask"].unsqueeze(-1)
+                pooled = hidden.masked_fill(~mask.bool(), 0).sum(dim=1) / mask.sum(dim=1)
+                embeddings[batch] = pooled.float().cpu().numpy()
+        return embeddings
+
+
+def unit_vectors(vectors):
+    return vectors / np.maximum(np.linalg.norm(vectors, axis=-1, keepdims=True), 1e-12)
 
 
 def load_chunk_qrels(folder, catalog, chunk_digest, doc_qrels):
@@ -125,7 +170,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--export", type=Path, required=True)
     parser.add_argument("--qrels", type=Path, required=True)
-    parser.add_argument("--arctic-model", type=Path, required=True)
+    models = parser.add_mutually_exclusive_group(required=True)
+    models.add_argument("--arctic-model", type=Path, help="Run the MiniLM and Arctic reference encoders")
+    models.add_argument("--models-dir", type=Path, help="Directory containing E5, BGE and OpenScholar")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     output = args.output_dir
@@ -147,43 +194,75 @@ def main():
     lexical_cache = {q["question"]: lexical.scores(q["question"]) for q in questions}
     cached = SimpleNamespace(scores=lexical_cache.__getitem__)
 
+    if args.models_dir:
+        configs = [(name, args.models_dir / name, query, passage, pooling)
+                   for name, query, passage, pooling in ADDITIONAL_ENCODERS]
+    else:
+        configs = [(ENCODERS[0], EMBED_MODEL_PATH, "", "", "mean"),
+                   (ENCODERS[1], args.arctic_model, SEARCH_PREFIX, "", "cls")]
+
     summary, results, encoder_runs = [], {}, []
-    for name, model_path, prompt in zip(ENCODERS, (EMBED_MODEL_PATH, args.arctic_model), (None, "query"), strict=True):
-        encoder = SentenceTransformer(str(model_path), device=None, local_files_only=True)
-        weights = fingerprint(model_path / "model.safetensors")
+    for name, model_path, query_prefix, passage_prefix, pooling in configs:
+        contriever = pooling == "contriever"
+        if contriever:
+            encoder = OpenScholarEncoder(model_path)
+        else:
+            encoder = SentenceTransformer(str(model_path), device=None, local_files_only=True)
+        weights = fingerprint(model_path / ("pytorch_model.bin" if contriever else "model.safetensors"))
+        download = model_path / "download.json"
+        revision = json.loads(download.read_text(encoding="utf-8")) if download.is_file() else None
+        encoded_chunks = chunks if not passage_prefix else [
+            {**chunk, "text": passage_prefix + chunk["text"]} for chunk in chunks]
+        names = (name, f"{name}-dot") if contriever else (name,)
         for limit in LIMITS:
             encoder.max_seq_length = limit
             tick = time.perf_counter()
-            embeddings = encode_chunks(chunks, encoder)
+            if contriever:
+                raw_embeddings = encoder.encode([c["text"] for c in encoded_chunks])
+                embeddings = unit_vectors(raw_embeddings)
+            else:
+                embeddings = encode_chunks(encoded_chunks, encoder)
             encoder_runs.append({"encoder": name, "limit": limit, "device": str(encoder.device),
                                  "weights": weights, "embedding_seconds": time.perf_counter() - tick,
-                                 "query_prompt": encoder.prompts[prompt] if prompt else None})
+                                 "query_prefix": query_prefix, "passage_prefix": passage_prefix,
+                                 "pooling": "masked_mean" if contriever else pooling,
+                                 "embedding_dimension": embeddings.shape[1], "snapshot": revision,
+                                 "scoring": {variant: ("cosine" if variant == name else "raw_dot_product")
+                                             for variant in names}})
             records, rankings = defaultdict(list), defaultdict(list)
             for q in questions:
                 qid, question = str(q["id"]), q["question"]
-                vector = encoder.encode([question], prompt_name=prompt, normalize_embeddings=True,
-                                        show_progress_bar=False)[0]
-                dense = embeddings @ vector
+                if contriever:
+                    vector = encoder.encode([query_prefix + question])[0]
+                    dense_scores = (embeddings @ unit_vectors(vector), raw_embeddings @ vector)
+                else:
+                    vector = encoder.encode([query_prefix + question], normalize_embeddings=True,
+                                            show_progress_bar=False)[0]
+                    dense_scores = (embeddings @ vector,)
                 base = {"id": q["id"], "domain": q["domain"]}
-                for method in METHODS:
-                    rows = rank_chunks(chunks, dense, question, method, cached,
-                                       RRF_K, RRF_DENSE_WEIGHT, RRF_BM25_WEIGHT)
-                    ranking = [row["chunk_id"] for row in rows]
-                    rankings[method].append({**base, "chunk_ids": ranking})
-                    records[method].append({**base, **evaluate_ranking(
-                        ranking, catalog, chunk_qrels[qid], doc_qrels[qid])})
-            for method in METHODS:
-                path = output / f"{name}-{limit}" / method
-                write_json(path / "ranking.json", {"questions": rankings[method]})
-                write_json(path / "metrics-by-question.json", records[method])
-                summary.extend(summarize(name, limit, method, records[method]))
-                results[(name, limit, method)] = records[method]
+                for variant, dense in zip(names, dense_scores, strict=True):
+                    for method in METHODS:
+                        key = (variant, limit, method)
+                        rows = rank_chunks(chunks, dense, question, method, cached,
+                                           RRF_K, RRF_DENSE_WEIGHT, RRF_BM25_WEIGHT)
+                        ranking = [row["chunk_id"] for row in rows]
+                        rankings[key].append({**base, "chunk_ids": ranking})
+                        records[key].append({**base, **evaluate_ranking(
+                            ranking, catalog, chunk_qrels[qid], doc_qrels[qid])})
+            for (variant, _, method), rows in records.items():
+                key = (variant, limit, method)
+                path = output / f"{variant}-{limit}" / method
+                write_json(path / "ranking.json", {"questions": rankings[key]})
+                write_json(path / "metrics-by-question.json", rows)
+                summary.extend(summarize(variant, limit, method, rows))
+                results[key] = rows
             print(f"Finished {name}-{limit} on {encoder.device}", flush=True)
         del encoder
 
-    pairs = [((e, k, "dense"), (e, k, "hybrid")) for e in ENCODERS for k in LIMITS]
-    pairs += [((e, 256, m), (e, 512, m)) for e in ENCODERS for m in METHODS]
-    pairs += [((ENCODERS[0], k, m), (ENCODERS[1], k, m)) for k in LIMITS for m in METHODS]
+    names = list(dict.fromkeys(name for name, _, _ in results))
+    pairs = [((e, k, "dense"), (e, k, "hybrid")) for e in names for k in LIMITS]
+    pairs += [((e, 256, m), (e, 512, m)) for e in names for m in METHODS]
+    pairs += [((a, k, m), (b, k, m)) for a, b in combinations(names, 2) for k in LIMITS for m in METHODS]
     write_json(output / "document-changes.json", [
         {"baseline": before, "candidate": after, "questions": document_changes(results[before], results[after])}
         for before, after in pairs])
