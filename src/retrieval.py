@@ -55,9 +55,86 @@ def _fold_char(char):
     return _fold(char)
 
 
-def _ordered_tokens(text, doc):
+# Acronym dictionary, built once from the chunk texts before BM25 tokenizes
+# them. Definitions: "Organization Foundation (OF)", "OF (Organization
+# Foundation)" and glossary table rows "| OF | Organization Foundation |".
+ACRONYM_WORD = re.compile(r"\w+(?:[-/&.]\w+)*")
+PARENTHESIZED = re.compile(r"\(([^()]+)\)")
+CLAUSE_BREAK = re.compile(r"[.,;:!?()\[\]{}|]")
+LONG_FORM_LOOKBACK = 300  # characters before "(": room for a 15-word long form
+
+
+def _is_short_form(text):
+    """One word of 2-10 characters with 2+ letters, at least one a capital."""
+    return (2 <= len(text) <= 10 and ACRONYM_WORD.fullmatch(text) is not None
+            and sum(map(str.isalpha, text)) >= 2 and any(map(str.isupper, text)))
+
+
+def _long_form(short, words):
+    """Shortest run of final `words` (at most min(n + 5, 2n) for n letters, as
+    in Schwartz & Hearst 2003) that holds the short form's letters in order,
+    the first one starting its first word; that word may not be the short form
+    itself ("| ALL | All modes |" defines nothing)."""
+    letters = [c for c in _fold(short) if c.isalpha()]
+    for size in range(1, min(len(words), len(letters) + 5, 2 * len(letters)) + 1):
+        run = words[-size:]
+        folded = _fold(" ".join(run))
+        rest = iter(folded[1:])
+        if (folded.startswith(letters[0]) and _fold(run[0]) != _fold(short)
+                and all(c in rest for c in letters[1:])):
+            return " ".join(run)
+    return None
+
+
+def _add_acronym(acronyms, short, words):
+    long_form = _long_form(short, words) if _is_short_form(short) else None
+    if long_form:
+        forms = acronyms.setdefault(short, [])
+        if long_form not in forms:
+            forms.append(long_form)
+
+
+def _clause_words(text, last=False):
+    """Words of the first clause of `text` (of the last one if `last`)."""
+    clauses = CLAUSE_BREAK.split(text)
+    return ACRONYM_WORD.findall(clauses[-1] if last else clauses[0])
+
+
+def acronym_dictionary(texts):
+    """Short form -> long forms defined in `texts`: {"OF": ["Organization
+    Foundation"], ...}. A pair counts only if the short form's letters occur in
+    order in the long form, the first one starting a word (its first word)."""
+    acronyms = {}
+    for text in texts:
+        for line in text.splitlines():
+            for match in PARENTHESIZED.finditer(line):
+                head = line[max(0, match.start() - LONG_FORM_LOOKBACK):match.start()]
+                before = _clause_words(head, last=True)
+                inside = match.group(1).strip()
+                if _is_short_form(inside):  # Organization Foundation (OF)
+                    _add_acronym(acronyms, inside, before)
+                elif before:                # OF (Organization Foundation)
+                    _add_acronym(acronyms, before[-1], _clause_words(inside))
+            if line.lstrip().startswith("|"):  # | OF | Organization Foundation |
+                cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+                cells = [cell for cell in cells if cell]
+                for short, long_text in zip(cells, cells[1:]):
+                    _add_acronym(acronyms, short, _clause_words(long_text))
+    return acronyms
+
+
+def _kept_acronym(text, acronyms):
+    """A stopword survives only as a capitalised acronym of 2+ letters that the
+    corpus defines: 'OF' (Organization Foundation) is kept; 'of', 'Of' and an
+    undefined 'NOT' are not."""
+    return text.isupper() and sum(map(str.isalpha, text)) >= 2 and text in acronyms
+
+
+def _ordered_tokens(text, doc, acronyms):
     """Lemmas in text order; each compound term follows right after the last
-    spaCy token it covers: 'IFMIF/EVEDA' -> ifmif, eveda, ifmif/eveda."""
+    spaCy token it covers: 'IFMIF/EVEDA' -> ifmif, eveda, ifmif/eveda.
+    Stopwords are dropped, except a defined acronym in capitals, which is kept
+    as its folded text rather than its lemma: 'OF' -> of."""
     pieces = [_fold_char(char) for char in text]
     owner = [i for i, piece in enumerate(pieces) for _ in piece]  # folded -> original
     terms = [(owner[m.end() - 1] + 1, m.group())
@@ -66,23 +143,27 @@ def _ordered_tokens(text, doc):
     for tok in doc:
         if not tok.is_stop:
             tokens += re.findall(r"\w+", _fold(tok.lemma_))
+        elif _kept_acronym(tok.text, acronyms):
+            tokens.append(_fold(tok.text))
         while pending < len(terms) and terms[pending][0] <= tok.idx + len(tok.text):
             tokens.append(terms[pending][1])
             pending += 1
     return tokens + [term for _, term in terms[pending:]]
 
 
-def lexical_tokens_many(texts):
+def lexical_tokens_many(texts, acronyms=None):
     """Lemmatized, stopword-free, folded words/numbers for each text, plus each
     compound term of the scientific tokenizer kept whole and unlemmatized,
-    placed right after the words it is made of."""
+    placed right after the words it is made of. A stopword written in capitals
+    that is a short form in `acronyms` (see acronym_dictionary) is kept."""
     texts = list(texts)
-    return [_ordered_tokens(text, doc)
+    acronyms = acronyms or {}
+    return [_ordered_tokens(text, doc, acronyms)
             for text, doc in zip(texts, _nlp().pipe(texts, batch_size=256))]
 
 
-def lexical_tokens(text):
-    return lexical_tokens_many([text])[0]
+def lexical_tokens(text, acronyms=None):
+    return lexical_tokens_many([text], acronyms)[0]
 
 
 class BM25Retriever:
@@ -92,7 +173,10 @@ class BM25Retriever:
         if not np.isfinite(k1) or k1 <= 0 or not np.isfinite(b) or not 0 <= b <= 1:
             raise ValueError("BM25 requires finite k1 > 0 and 0 <= b <= 1")
         self.k1, self.b = k1, b
-        tokens = lexical_tokens_many(chunk["text"] for chunk in chunks)
+        texts = [chunk["text"] for chunk in chunks]
+        # Ready before any chunk is tokenized; questions reuse it unchanged.
+        self.acronyms = acronym_dictionary(texts)
+        tokens = lexical_tokens_many(texts, self.acronyms)
         if not any(tokens):
             raise ValueError("BM25 corpus has no lexical tokens")
         self.model = BM25Okapi(tokens, k1=k1, b=b)
@@ -102,7 +186,8 @@ class BM25Retriever:
         # contribution is zero: no query term occurs. Keep such chunks in the
         # corpus statistics so existing configurations retain identical scores.
         with np.errstate(divide="ignore", invalid="ignore"):
-            values = np.asarray(self.model.get_scores(lexical_tokens(question)))
+            values = np.asarray(self.model.get_scores(
+                lexical_tokens(question, self.acronyms)))
         values[np.asarray(self.model.doc_len) == 0] = 0.0
         if not np.isfinite(values).all():
             raise ValueError("BM25 produced non-finite scores for nonempty chunks")
