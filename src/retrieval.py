@@ -45,11 +45,40 @@ def _nlp():
     return spacy.load(SPACY_MODEL_PATH, exclude=["parser", "ner"])
 
 
+# Compound terms of the "scientific" tokenizer (hyphens, slashes, decimals,
+# exponents: ifmif-dones, ifmif/eveda, 1.25), matched on folded text.
+SCIENTIFIC_TERM = re.compile(r"[a-z0-9]+(?:[-/.^][a-z0-9]+)+", re.IGNORECASE)
+
+
+@lru_cache(maxsize=None)
+def _fold_char(char):
+    return _fold(char)
+
+
+def _ordered_tokens(text, doc):
+    """Lemmas in text order; each compound term follows right after the last
+    spaCy token it covers: 'IFMIF/EVEDA' -> ifmif, eveda, ifmif/eveda."""
+    pieces = [_fold_char(char) for char in text]
+    owner = [i for i, piece in enumerate(pieces) for _ in piece]  # folded -> original
+    terms = [(owner[m.end() - 1] + 1, m.group())
+             for m in SCIENTIFIC_TERM.finditer("".join(pieces))]
+    tokens, pending = [], 0
+    for tok in doc:
+        if not tok.is_stop:
+            tokens += re.findall(r"\w+", _fold(tok.lemma_))
+        while pending < len(terms) and terms[pending][0] <= tok.idx + len(tok.text):
+            tokens.append(terms[pending][1])
+            pending += 1
+    return tokens + [term for _, term in terms[pending:]]
+
+
 def lexical_tokens_many(texts):
-    """Lemmatized, stopword-free, folded words/numbers for each text."""
-    return [[t for tok in doc if not tok.is_stop
-             for t in re.findall(r"\w+", _fold(tok.lemma_))]
-            for doc in _nlp().pipe(texts, batch_size=256)]
+    """Lemmatized, stopword-free, folded words/numbers for each text, plus each
+    compound term of the scientific tokenizer kept whole and unlemmatized,
+    placed right after the words it is made of."""
+    texts = list(texts)
+    return [_ordered_tokens(text, doc)
+            for text, doc in zip(texts, _nlp().pipe(texts, batch_size=256))]
 
 
 def lexical_tokens(text):
