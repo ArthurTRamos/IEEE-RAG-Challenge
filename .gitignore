@@ -11,5 +11,3 @@ experiments/runs/
 models/
 .cache/
 *.pdf
-*p0-p1-p3-choquet-rerank-7500
-*p4-pymupdf-sections-choquet-rerank30-7500 (2)
