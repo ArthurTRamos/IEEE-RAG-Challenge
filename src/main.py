@@ -4,7 +4,7 @@ Answering with LLMs.
 
 Blind retrieval over the whole corpus: every PDF in corpus_dir is parsed with
 Docling, chunked and embedded once per run, then for each question every
-chunk is ranked by cosine similarity and the best-ranked ones are packed
+chunk is ranked by four-channel Choquet fusion and the best-ranked ones are packed
 into a fixed context budget before asking the base model. No document_id is
 known to this code — the same "search has to find it" design as a real
 participant would face.
@@ -59,8 +59,8 @@ else:
     from retrieval import build_index, retrieve
 
 MAX_NEW_TOKENS = 2048
-# Selected submission: dense + BM25 with weighted RRF.
-RETRIEVAL_METHOD = "hybrid"
+# Four-channel Choquet fusion. Set to "hybrid" for the weighted RRF control.
+RETRIEVAL_METHOD = "choquet"
 BM25_K1 = 1.25
 BM25_B = 0.75
 RRF_K = 60

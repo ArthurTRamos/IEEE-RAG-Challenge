@@ -1,10 +1,12 @@
-"""Dense baseline retrieval, shared by submission and local evaluation.
+"""Corpus indexing and dense, lexical, RRF and Choquet retrieval.
 
 No generative model is imported or loaded here. Chunking and context selection
 retain the starter kit's character-based overlap and first-overflow stopping rule.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass
+from itertools import combinations
 from functools import lru_cache
 from pathlib import Path
 import re
@@ -30,6 +32,7 @@ class RetrievalIndex:
     failures: list[dict]
     build_seconds: float
     lexical_index: object = None
+    structure: "CorpusStructure | None" = None
 
 
 def _fold(text):
@@ -80,15 +83,106 @@ class BM25Retriever:
         return values
 
 
+REFERENCE = re.compile(
+    r"\b(table|fig(?:ure)?|eq(?:uation)?|theorem|algorithm|section)\.?\s*"
+    r"\(?(\d+[a-z]?)\b", re.IGNORECASE,
+)
+DENSITIES = np.array([0.52, 0.69, 0.18, 0.43])  # dense, BM25, document, graph
+
+
+def _normalized_text(text):
+    return " ".join(text.casefold().split())
+
+
+def _unit_scores(values):
+    values = np.asarray(values, dtype=np.float64)
+    span = np.ptp(values)
+    return (values - values.min()) / span if span > 0 else np.zeros_like(values)
+
+
+class CorpusStructure:
+    """Document openings and weighted intra-document edges, reused across questions."""
+
+    def __init__(self, chunks):
+        import networkx as nx
+
+        self.fields = {}
+        self.graph = nx.Graph()
+        references = defaultdict(list)
+        previous = {}
+        counts = defaultdict(int)
+        for i, chunk in enumerate(chunks):
+            doc = chunk["document_id"]
+            if doc not in self.fields:
+                self.fields[doc] = [_normalized_text(chunk.get("document_title") or "")]
+            if counts[doc] < 4:
+                self.fields[doc].append(_normalized_text(chunk["text"][:600]))
+            counts[doc] += 1
+            self.graph.add_node(i)
+            if doc in previous:
+                self.graph.add_edge(previous[doc], i, weight=0.6)
+            previous[doc] = i
+            for kind, number in REFERENCE.findall(chunk["text"].lower()):
+                canonical = {"figure": "fig", "equation": "eq"}.get(kind, kind)
+                nodes = references[doc, canonical, number]
+                if not nodes or nodes[-1] != i:
+                    nodes.append(i)
+        for nodes in references.values():
+            if len(nodes) <= 12:
+                self.graph.add_weighted_edges_from((a, b, 1.0) for a, b in combinations(nodes, 2))
+
+    def document_scores(self, question, chunks):
+        from rapidfuzz import fuzz
+
+        query = _normalized_text(question)
+        scores = {doc: max((fuzz.partial_ratio(query, field) for field in fields
+                            if len(field) >= 8), default=0.0)
+                  for doc, fields in self.fields.items()}
+        return _unit_scores([scores[c["document_id"]] for c in chunks])
+
+    def graph_scores(self, seeds):
+        import networkx as nx
+
+        top = np.argsort(-seeds, kind="stable")[:12]
+        personalization = {int(i): seeds[i] for i in top if seeds[i] > 0}
+        if personalization and self.graph.number_of_edges():
+            try:
+                scores = nx.pagerank(self.graph, alpha=0.80, personalization=personalization,
+                                     max_iter=100, tol=1e-4)
+                return _unit_scores([scores[i] for i in range(len(seeds))])
+            except nx.PowerIterationFailedConvergence:
+                pass
+        return np.zeros_like(seeds)
+
+
+@lru_cache(maxsize=1)
+def _choquet_lambda():
+    from scipy.optimize import brentq
+
+    # These four singleton capacities sum to more than one, so lambda is negative.
+    return brentq(lambda x: np.prod(1 + x * DENSITIES) - (1 + x), -1.0, -1e-8)
+
+
+def _choquet(channels):
+    """Integrate ascending score increments against their upper-set capacities."""
+    channels = np.asarray(channels, dtype=np.float64)
+    lam = _choquet_lambda()
+    order = np.argsort(channels, axis=1)
+    levels = np.take_along_axis(channels, order, axis=1)
+    products = np.cumprod((1 + lam * DENSITIES[order])[:, ::-1], axis=1)[:, ::-1]
+    capacities = (products - 1) / lam
+    return (np.diff(levels, prepend=0.0, axis=1) * capacities).sum(axis=1)
+
+
 def rank_chunks(chunks, dense_scores, question, method="dense", lexical_index=None,
-                rrf_k=60, dense_weight=1.0, bm25_weight=1.0):
-    """Weighted RRF over all dense chunks and positive BM25 matches.
+                rrf_k=60, dense_weight=1.0, bm25_weight=1.0, structure=None):
+    """Rank chunks using the selected method. RRF uses only positive BM25 matches.
 
     No fixed top-k candidate cutoff. BM25 zero/negative scores contribute no
     lexical vote. Stable lexical/fusion ties follow canonical chunk order.
     The dense sort retains the original NumPy default for baseline equivalence.
     """
-    if method not in {"dense", "bm25", "hybrid"}:
+    if method not in {"dense", "bm25", "hybrid", "choquet"}:
         raise ValueError(f"Unknown retrieval method: {method}")
     if not np.isfinite(rrf_k) or rrf_k <= 0:
         raise ValueError("RRF constant must be finite and positive")
@@ -105,6 +199,14 @@ def rank_chunks(chunks, dense_scores, question, method="dense", lexical_index=No
         order = np.argsort(-scores)
     elif method == "bm25":
         scores = lexical_scores
+        order = np.argsort(-scores, kind="stable")
+    elif method == "choquet":
+        structure = structure or CorpusStructure(chunks)
+        dense = _unit_scores(np.maximum(dense_scores, 0))
+        lexical = _unit_scores(np.maximum(lexical_scores, 0))
+        document = structure.document_scores(question, chunks)
+        graph = structure.graph_scores((dense + lexical) / 2)
+        scores = _choquet(np.column_stack((dense, lexical, document, graph)))
         order = np.argsort(-scores, kind="stable")
     else:
         scores = np.zeros(len(chunks), dtype=np.float64)
@@ -232,7 +334,13 @@ def build_index(corpus_dir, embed_model_path=EMBED_MODEL_PATH,
     chunks, failures = [], []
     for pdf in pdfs:
         try:
-            text = _export_markdown(converter.convert(str(pdf)).document, pdf)
+            document = converter.convert(str(pdf)).document
+            title = next((item.text for item in document.texts
+                          if item.label == "title" and item.text.strip()), "")
+            if not title and document.texts and document.texts[0].label == "section_header":
+                title = document.texts[0].text
+            text = _export_markdown(document, pdf)
+            del document
             parts = _chunk_markdown(text)
             if not parts:
                 raise ValueError("PDF produced no text chunks")
@@ -242,7 +350,7 @@ def build_index(corpus_dir, embed_model_path=EMBED_MODEL_PATH,
             continue
         for number, part in enumerate(parts):
             chunks.append({"chunk_id": f"{pdf.stem}.pdf#{number}",
-                           "document_id": pdf.stem,
+                           "document_id": pdf.stem, "document_title": title,
                            "source_path": pdf.relative_to(corpus_dir).as_posix(),
                            "text": part})
     if not chunks:
@@ -272,8 +380,10 @@ def retrieve(question, index, tokenizer=None, max_tokens=MAX_CONTEXT_TOKENS,
     if method != "dense" and (index.lexical_index is None or
                                (index.lexical_index.k1, index.lexical_index.b) != (k1, b)):
         index.lexical_index = BM25Retriever(index.chunks, k1, b)
+    if method == "choquet" and index.structure is None:
+        index.structure = CorpusStructure(index.chunks)
     ranking = rank_chunks(index.chunks, similarities, question, method,
-                          index.lexical_index, rrf_k, dense_weight, bm25_weight)
+                          index.lexical_index, rrf_k, dense_weight, bm25_weight, index.structure)
     return select_context(ranking, tokenizer, max_tokens)
 
 
