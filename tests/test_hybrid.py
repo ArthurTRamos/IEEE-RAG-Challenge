@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -77,6 +78,64 @@ class HybridTests(unittest.TestCase):
         for budget in (1, 15, 25, 10000):
             self.assertEqual(select_context(rows, Tokenizer(), budget),
                              select_context(rows, Tokenizer(), budget, token_counts=cache))
+
+    def test_title_match_multiplies_all_chunks_after_rrf(self):
+        chunks = [
+            {"document_id": "base", "document_title": "ZeroDiff: Image Generation"},
+            {"document_id": "plus", "document_title": "ZeroDiff++: Image Adaptation"},
+            {"document_id": "plus"},
+            {"document_id": "other"},
+        ]
+        lexical = Mock()
+        lexical.scores.return_value = np.zeros(4)
+        dense = np.array([4, 3, 2, 1])
+        question = "What does ZeroDiff++’s method do?"
+        control = rank_chunks(chunks, dense, question, "hybrid", lexical)
+        boosted = rank_chunks(chunks, dense, question, "hybrid", lexical, title_multiplier=1.1)
+        self.assertEqual([row["document_id"] for row in boosted], ["plus", "plus", "base", "other"])
+        for row, index in zip(boosted, (1, 2, 0, 3)):
+            factor = 1.1 if index in (1, 2) else 1.0
+            self.assertEqual(row["score"], factor * control[index]["score"])
+            self.assertEqual(row["dense_score"], control[index]["dense_score"])
+
+    def test_normalized_title_and_unambiguous_aliases(self):
+        from src.retrieval import _title_matches
+
+        chunks = [
+            {"document_id": "a", "document_title": "FACE: A Counterfactual Framework"},
+            {"document_id": "b", "document_title": "Mesures de l’énergie pour IFMIF–DONES"},
+            {"document_id": "c", "document_title": "FAST: System Modelling"},
+            {"document_id": "d", "document_title": "Fusion System Testing (FAST)"},
+        ]
+        for query, expected in (
+            ("How does FACE work?", {"a": "alias"}),
+            ("Does it detect a human face?", {}),
+            ("Face detection uses which features?", {}),
+            ("What does \"Mesures de l'energie pour IFMIF-DONES\" report?", {"b": "full"}),
+            ("What does FAST report about DONES?", {}),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(_title_matches(query, chunks), expected)
+
+    def test_full_title_multiplier_takes_precedence_and_requires_every_word(self):
+        chunks = [
+            {"document_id": "a", "document_title": "OneSearch: A Framework for Search"},
+            {"document_id": "b", "document_title": "Mamba: Linear-Time Sequence Modeling"},
+            {"document_id": "c", "document_title": "Bayesian Analysis of Search"},
+        ]
+        lexical = Mock()
+        lexical.scores.return_value = np.ones(3)
+        dense = np.array([3, 2, 1])
+        for text, factor in (("OneSearch: A Framework for Search", 1.25),
+                             ("OneSearch: Framework for Search", 1.10)):
+            with self.subTest(title=text):
+                query = f"How do {text} and Mamba compare?"
+                control = rank_chunks(chunks, dense, query, "hybrid", lexical)
+                boosted = rank_chunks(chunks, dense, query, "hybrid", lexical,
+                                      title_multiplier=1.10, full_title_multiplier=1.25)
+                expected = {row["document_id"]: row["score"] * weight
+                            for row, weight in zip(control, (factor, 1.10, 1.0))}
+                self.assertEqual({row["document_id"]: row["score"] for row in boosted}, expected)
 
     def test_unicode_tokenization_is_shared_by_queries_and_documents(self):
         self.assertEqual(lexical_tokens("IFMIF-DONES 1.25 ÉNERGIE"),

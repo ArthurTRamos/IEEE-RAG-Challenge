@@ -19,6 +19,10 @@ MAX_CONTEXT_TOKENS = 10_000
 EMBED_MODEL_PATH = Path(__file__).parent / "embed_model"
 DOCLING_MODELS_PATH = Path(__file__).parent / "docling_models"
 SPACY_MODEL_PATH = Path(__file__).parent / "spacy_model"  # en_core_web_sm 3.8.0
+TITLE_WORD = re.compile(r"[^\W_]+(?:\+\+|#)?")
+TITLE_ACRONYM = re.compile(r"\(([A-Z][A-Z\d]*(?:[-–‑][A-Z\d]+)*)\)")
+GENERIC_HEADINGS = {"abstract", "introduction", "highlights", "research article",
+                    "original research", "paper open access", "article"}
 
 
 @dataclass
@@ -80,13 +84,86 @@ class BM25Retriever:
         return values
 
 
+def _title_phrase(text):
+    # Keep symbols that distinguish names such as ZeroDiff and ZeroDiff++.
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(TITLE_WORD.findall(text))
+
+
+def _usable_title(text):
+    phrase = _title_phrase(text or "")
+    return (len(phrase.split()) >= 2 and phrase.casefold() not in GENERIC_HEADINGS
+            and not text.lower().rstrip().endswith((".pdf", ".doc", ".docx", ".ppt", ".pptx")))
+
+
+def _document_title(document, markdown, pdf_path):
+    for item in document.texts:
+        if item.label == "title" and _usable_title(item.text):
+            return " ".join(item.text.split())
+    # Docling sometimes labels the opening title as a section heading.
+    opening = markdown.lstrip()
+    while opening.startswith("<!-- image -->"):
+        opening = opening.removeprefix("<!-- image -->").lstrip()
+    heading = re.match(r"^#{1,6}\s+([^\n]+)", opening)
+    if heading and _usable_title(heading[1]):
+        return heading[1].strip()
+
+    import pymupdf
+
+    try:
+        with pymupdf.open(pdf_path) as pdf:
+            title = (pdf.metadata or {}).get("title", "")
+    except (RuntimeError, OSError):
+        return None
+    return " ".join(title.split()) if _usable_title(title) else None
+
+
+def _title_matches(question, chunks):
+    """Map matched documents to 'full' or 'alias', giving full titles precedence."""
+    query = _title_phrase(question)
+    normalized_query = f" {query.casefold()} "
+    titles = {c["document_id"]: c["document_title"] for c in chunks
+              if c.get("document_title")}
+    matches = {}
+    aliases = {}
+    for doc_id, title in titles.items():
+        phrase = _title_phrase(title).casefold()
+        if phrase and f" {phrase} " in normalized_query:
+            matches[doc_id] = "full"
+
+        # A single name before ':' or a parenthesized acronym is explicit in the title.
+        prefix, separator, _ = title.partition(":")
+        names = TITLE_ACRONYM.findall(title)
+        if separator and TITLE_WORD.fullmatch(prefix.strip()):
+            names.append(prefix.strip())
+        for name in names:
+            alias = _title_phrase(name).casefold()
+            if len(alias.replace(" ", "")) >= 4:
+                aliases.setdefault(alias, {})[doc_id] = name.isupper()
+
+    for alias, documents in aliases.items():
+        if len(documents) != 1 or f" {alias} " not in normalized_query:
+            continue
+        doc_id, acronym = next(iter(documents.items()))
+        if acronym:
+            # A lowercase common word such as "face" is weak evidence for FACE.
+            mentions = re.finditer(rf"(?<!\S){re.escape(alias)}(?!\S)", query, re.I)
+            if not any(any(c.isupper() for c in mention[0][1:]) for mention in mentions):
+                continue
+        matches.setdefault(doc_id, "alias")
+    return matches
+
+
 def rank_chunks(chunks, dense_scores, question, method="dense", lexical_index=None,
-                rrf_k=60, dense_weight=1.0, bm25_weight=1.0):
+                rrf_k=60, dense_weight=1.0, bm25_weight=1.0, *,
+                title_multiplier=1.0, full_title_multiplier=None):
     """Weighted RRF over all dense chunks and positive BM25 matches.
 
     No fixed top-k candidate cutoff. BM25 zero/negative scores contribute no
     lexical vote. Stable lexical/fusion ties follow canonical chunk order.
     The dense sort retains the original NumPy default for baseline equivalence.
+    Title matching scales the final hybrid score of each chunk in a matching document.
     """
     if method not in {"dense", "bm25", "hybrid"}:
         raise ValueError(f"Unknown retrieval method: {method}")
@@ -95,6 +172,14 @@ def rank_chunks(chunks, dense_scores, question, method="dense", lexical_index=No
     if (not np.isfinite([dense_weight, bm25_weight]).all()
             or min(dense_weight, bm25_weight) < 0 or dense_weight + bm25_weight <= 0):
         raise ValueError("RRF weights must be finite, nonnegative and not both zero")
+    if full_title_multiplier is None:
+        full_title_multiplier = title_multiplier
+    if (not np.isfinite([title_multiplier, full_title_multiplier]).all()
+            or min(title_multiplier, full_title_multiplier) < 1):
+        raise ValueError("Title multipliers must be finite and at least 1")
+    boost_titles = max(title_multiplier, full_title_multiplier) > 1
+    if boost_titles and method != "hybrid":
+        raise ValueError("Title boosting requires hybrid RRF scores")
     lexical_scores = None
     if method != "dense":
         if lexical_index is None:
@@ -113,6 +198,11 @@ def rank_chunks(chunks, dense_scores, question, method="dense", lexical_index=No
         positive_order = lexical_order[lexical_scores[lexical_order] > 0]
         for channel, weight in ((dense_order, dense_weight), (positive_order, bm25_weight)):
             scores[channel] += weight / (rrf_k + np.arange(1, len(channel) + 1))
+        if boost_titles:
+            matches = _title_matches(question, chunks)
+            if matches:
+                factors = {"full": full_title_multiplier, "alias": title_multiplier, None: 1.0}
+                scores *= [factors[matches.get(chunk.get("document_id"))] for chunk in chunks]
         order = np.argsort(-scores, kind="stable")
     ranking = []
     for rank, i in enumerate(order, 1):
@@ -232,7 +322,10 @@ def build_index(corpus_dir, embed_model_path=EMBED_MODEL_PATH,
     chunks, failures = [], []
     for pdf in pdfs:
         try:
-            text = _export_markdown(converter.convert(str(pdf)).document, pdf)
+            document = converter.convert(str(pdf)).document
+            text = _export_markdown(document, pdf)
+            title = _document_title(document, text, pdf)
+            del document
             parts = _chunk_markdown(text)
             if not parts:
                 raise ValueError("PDF produced no text chunks")
@@ -243,6 +336,7 @@ def build_index(corpus_dir, embed_model_path=EMBED_MODEL_PATH,
         for number, part in enumerate(parts):
             chunks.append({"chunk_id": f"{pdf.stem}.pdf#{number}",
                            "document_id": pdf.stem,
+                           "document_title": title,
                            "source_path": pdf.relative_to(corpus_dir).as_posix(),
                            "text": part})
     if not chunks:
@@ -257,7 +351,8 @@ def build_index(corpus_dir, embed_model_path=EMBED_MODEL_PATH,
 
 def retrieve(question, index, tokenizer=None, max_tokens=MAX_CONTEXT_TOKENS,
              method="dense", k1=1.25, b=0.75, rrf_k=60,
-             dense_weight=1.0, bm25_weight=1.0):
+             dense_weight=1.0, bm25_weight=1.0, *,
+             title_multiplier=1.0, full_title_multiplier=None):
     """Return the full ranking and, when tokenized, the actual baseline context.
 
     The budget counts chunk text only, as in the starter kit. Headers, question
@@ -273,7 +368,9 @@ def retrieve(question, index, tokenizer=None, max_tokens=MAX_CONTEXT_TOKENS,
                                (index.lexical_index.k1, index.lexical_index.b) != (k1, b)):
         index.lexical_index = BM25Retriever(index.chunks, k1, b)
     ranking = rank_chunks(index.chunks, similarities, question, method,
-                          index.lexical_index, rrf_k, dense_weight, bm25_weight)
+                          index.lexical_index, rrf_k, dense_weight, bm25_weight,
+                          title_multiplier=title_multiplier,
+                          full_title_multiplier=full_title_multiplier)
     return select_context(ranking, tokenizer, max_tokens)
 
 

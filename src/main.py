@@ -4,9 +4,9 @@ Answering with LLMs.
 
 Blind retrieval over the whole corpus (retrieval.py): every PDF in corpus_dir
 is parsed with Docling, chunked, embedded and BM25-indexed once per run; for
-each question every chunk is ranked by dense + BM25 weighted RRF and the best
-ones are packed into a fixed context budget before asking the base model. No
-document_id of the question is known to this code.
+each question every chunk is ranked by dense + BM25 weighted RRF with a title
+match multiplier. The best ones are packed into a fixed context budget before
+asking the base model. No document_id of the question is known to this code.
 
 Prompt layout (see build_messages):
   system  SYSTEM_PROMPT: role, how to use the fragments, answer format by
@@ -81,6 +81,8 @@ BM25_B = 0.75
 RRF_K = 60
 RRF_DENSE_WEIGHT = 1.0
 RRF_BM25_WEIGHT = 0.75
+TITLE_MULTIPLIER = 1.10  # Use 1.0 for the RRF control.
+FULL_TITLE_MULTIPLIER = TITLE_MULTIPLIER
 
 # Prompt layout switches, for A/B comparisons.
 MOST_RELEVANT_LAST = True   # False restores the old best-first order
@@ -174,7 +176,9 @@ def answer(question: str, corpus_dir: str, model_id: str) -> str:
             chunks = retrieve(question, index, tokenizer, method=RETRIEVAL_METHOD,
                               k1=BM25_K1, b=BM25_B, rrf_k=RRF_K,
                               dense_weight=RRF_DENSE_WEIGHT,
-                              bm25_weight=RRF_BM25_WEIGHT)["selected_chunks"] or []
+                              bm25_weight=RRF_BM25_WEIGHT,
+                              title_multiplier=TITLE_MULTIPLIER,
+                              full_title_multiplier=FULL_TITLE_MULTIPLIER)["selected_chunks"] or []
         except Exception as exc:
             print(f"[rag] retrieval failed, answering without fragments: {exc!r}", flush=True)
             chunks = []

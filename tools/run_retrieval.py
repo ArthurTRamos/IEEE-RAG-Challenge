@@ -33,7 +33,19 @@ def main():
     parser.add_argument("--rrf-k", type=float, default=60)
     parser.add_argument("--dense-weight", type=float, default=1.0)
     parser.add_argument("--bm25-weight", type=float, default=1.0)
+    parser.add_argument("--title-multiplier", type=float, default=1.0,
+                        help="Multiply hybrid RRF scores for documents matching a title alias")
+    parser.add_argument("--full-title-multiplier", type=float,
+                        help="Multiplier for a full title in the query (defaults to --title-multiplier)")
     args = parser.parse_args()
+    if not 1.0 <= args.title_multiplier < float("inf"):
+        parser.error("--title-multiplier must be finite and at least 1")
+    if args.full_title_multiplier is None:
+        args.full_title_multiplier = args.title_multiplier
+    if not 1.0 <= args.full_title_multiplier < float("inf"):
+        parser.error("--full-title-multiplier must be finite and at least 1")
+    if max(args.title_multiplier, args.full_title_multiplier) > 1 and args.method != "hybrid":
+        parser.error("Title multipliers require --method hybrid")
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         parser.error("Output directory must be empty; use a new directory for each run")
     started = time.perf_counter()
@@ -61,6 +73,8 @@ def main():
                                 "bm25_b": args.b, "rrf_k": args.rrf_k,
                                 "rrf_dense_weight": args.dense_weight,
                                 "rrf_bm25_weight": args.bm25_weight,
+                                "title_multiplier": args.title_multiplier,
+                                "full_title_multiplier": args.full_title_multiplier,
                                 "context_chunk_text_budget": MAX_CONTEXT_TOKENS}})
     ranking = {"variant": args.method, "questions": []}
     context = {"variant": f"{args.method}_selected_context", "questions": []}
@@ -68,7 +82,9 @@ def main():
         tick = time.perf_counter()
         result = retrieve(question["question"], index, tokenizer, method=args.method,
                           k1=args.k1, b=args.b, rrf_k=args.rrf_k,
-                          dense_weight=args.dense_weight, bm25_weight=args.bm25_weight)
+                          dense_weight=args.dense_weight, bm25_weight=args.bm25_weight,
+                          title_multiplier=args.title_multiplier,
+                          full_title_multiplier=args.full_title_multiplier)
         base = {"id": question["id"], "domain": question["domain"],
                 "question": question["question"]}
         ranking["questions"].append({**base, "chunks": result["chunks"],
