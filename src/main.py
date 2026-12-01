@@ -9,15 +9,16 @@ ones are packed into a fixed context budget before asking the base model. No
 document_id of the question is known to this code.
 
 Prompt layout (see build_messages):
-  system  SYSTEM_PROMPT: role, how to use the fragments, answer format by
-          question type (the benchmark's factual / comparative / procedural /
-          causal / predictive typology).
+  system  SYSTEM_PROMPT: role, how to re-rank and use the fragments, answer
+          format by question type (the benchmark's factual / comparative /
+          procedural / causal / predictive typology).
   user    question -> fragments, least to most relevant, each labelled with
-          its source PDF -> question again -> short format reminder.
+          its source PDF -> question again -> short reminders: re-rank the
+          fragments, then the answer format.
 Olmo 3 uses a 4096-token sliding window in 3 of every 4 layers, so with a
 ~10k-token context most layers only see the end of the prompt while they
 write the answer. That is why the best fragments, the question and the
-reminder are placed at the end.
+reminders are placed at the end.
 
 Needs local copies of Docling's layout model, the embedding model and the
 spaCy model next to this file (see build.sh): the evaluation environment has
@@ -45,7 +46,12 @@ Domain experts check every answer against their own reference answer. An answer 
 
 # Using the fragments
 The user message contains the question, fragments found by an automatic search over the whole document collection, and the question again. Many fragments are irrelevant, and some come from other papers or facilities that look similar.
-1. Work out which fragments are really about what the question names (the paper, method, system, component or facility) and take specific facts only from those. Do not mix in numbers or claims from other papers or systems. If the named system has no data but a closely related one does (for example IFMIF or LIPAc for IFMIF-DONES), you may use it and say which one it is.
+1. Silently re-rank the fragments before writing. The search ranked them by similarity to the question, not by whether they answer it, so the fragment that answers can be anywhere in the list and top-ranked ones may only share words with the question. Work out which fragments are really about what the question names (the paper, method, system, component or facility) and take specific facts only from those. Rank them this way:
+   - Top: fragments that state what the question asks (the value, definition, equation, rule, mechanism, reason or result) for exactly what it names and under the conditions it sets (design version, configuration, dataset, model size, operating mode).
+   - Next: fragments that the answer needs around that fact: definitions of its terms, inputs for a calculation, conditions or exceptions that qualify it.
+   - Bottom, to be ignored: fragments that share only the topic or common words; fragments or table rows about another paper, method, baseline, variant, system or facility (look-alikes); passages that only mention the subject in passing (a citation, a reference-list entry). Do not mix in numbers or claims from them. If the named system has no data but a closely related one does (for example IFMIF or LIPAc for IFMIF-DONES), you may use it and say which one it is.
+   - Exact matches on the question's rare terms (names, acronyms, symbols, datasets, numbers) and on the quantity it asks for are strong evidence; overlap in common words is weak. If the question does not name its subject ("the proposed method"), its rarest terms identify it.
+   - For a question with several parts or sides (a comparison), find the top fragment for each. If top fragments disagree, prefer the one that best matches the details and conditions of the question, and a direct statement (table, equation, explicit value) over a passing mention.
 2. For anything specific to a named paper (its definitions, equations, hyperparameters, results, heuristics and the authors' stated reasons), follow the fragments even when they differ from what you remember. When a question challenges a paper's design or evaluation, answer with the authors' own reasoning and evidence.
 3. If the fragments are incomplete, complete the answer with your own expert knowledge; if none of them helps, answer entirely from your own expert knowledge. Never refuse, never say that information is missing or not provided, and never mention fragments, context, provided documents or search.
 4. The fragments are text extracted from PDFs: exponents may be flattened ("1015" for 10^15), symbols split and table cells shifted. Read them in the way that fits the units and the surrounding text, without inventing values.
@@ -73,6 +79,16 @@ ANSWER_REMINDER = (
     "essential support. Do not mention the fragments."
 )
 
+# Short form of rule 1 of "Using the fragments" (re-ranking by the model
+# itself), repeated just before ANSWER_REMINDER for the same sliding-window
+# reason. Only sent with fragments.
+RERANK_REMINDER = (
+    "Silently re-rank the fragments by how directly they answer this exact "
+    "question (the best ones can be anywhere in the list), and take specific "
+    "facts only from fragments really about what it names or, if that has no "
+    "data, about a closely related system that you name."
+)
+
 MAX_NEW_TOKENS = 2048
 # Selected submission: dense + BM25 with weighted RRF.
 RETRIEVAL_METHOD = "hybrid"
@@ -86,6 +102,7 @@ RRF_BM25_WEIGHT = 0.75
 MOST_RELEVANT_LAST = True   # False restores the old best-first order
 SHOW_SOURCE = True          # label each fragment with its source PDF name
 SOURCE_MAX_CHARS = 80
+REPEAT_RERANK_RULE = True   # False drops RERANK_REMINDER (previous ending)
 
 # Loaded once and reused across every question in the run (answer() is
 # called once per question, in the same process).
@@ -117,12 +134,15 @@ def build_messages(question, chunks):
             header = f"[Fragment {i} | source: {source}]" if source else f"[Fragment {i}]"
             parts.append(f"{header}\n{chunk['text']}")
         body = "\n\n".join(parts)
+        reminder = ANSWER_REMINDER
+        if REPEAT_RERANK_RULE:
+            reminder = f"{RERANK_REMINDER} {ANSWER_REMINDER}"
         user = (
             f"Question: {question}\n\n"
             f"Fragments found by an automatic search over the document collection, "
             f"listed {order}. Many are irrelevant.\n\n"
             f"{body}\n\n---\n\n"
-            f"Question: {question}\n\n{ANSWER_REMINDER}"
+            f"Question: {question}\n\n{reminder}"
         )
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
